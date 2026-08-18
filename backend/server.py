@@ -133,9 +133,10 @@ async def delete_transaction(tx_id: str):
 
 @api.get("/dashboard")
 async def dashboard():
+    # Seed only once — when the collection has never held any transactions.
+    if await db.transactions.count_documents({}) == 0:
+        await seed_transactions()
     docs = await db.transactions.find({"deletion_status": {"$ne": "DELETED"}}, {"_id": 0}).to_list(1000)
-    if not docs:
-        docs = await seed_transactions()
     today = now_ist().date().isoformat()
     def total(items, kind): return round(sum(x["amount"] for x in items if x["transaction_type"] == kind), 2)
     todays = [x for x in docs if x["transaction_date"] == today]
@@ -254,7 +255,7 @@ async def tg_handle_command(chat_id: str, text: str):
             lines.append(f"{sign}₹{d['amount']:,.2f} · {d['category']} · {d['transaction_date']}")
         await tg_send(chat_id, "\n".join(lines))
     elif cmd == "/undo":
-        last = await db.transactions.find_one({"deletion_status":{"$ne":"DELETED"}, "source":"TELEGRAM"}, sort=[("created_at",-1)])
+        last = await db.transactions.find_one({"deletion_status": {"$ne": "DELETED"}}, sort=[("created_at", -1)])
         if not last:
             await tg_send(chat_id, "Nothing to undo.")
             return

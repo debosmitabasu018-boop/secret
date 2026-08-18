@@ -1,0 +1,20 @@
+{
+  "summary": "Backend-only regression + bug-fix verification for Ledgerly (public preview URL). Wrote /app/backend/tests/backend_test.py (single class, xdist-safe) covering all three requested bug fixes and full Telegram/webhook regression. 12/12 pytest cases passed.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": ["/app/backend/tests/backend_test.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "server.py line 326: /edit still filters `source: TELEGRAM` when picking the 'most recent' entry — inconsistent with the new /undo behaviour. Consider dropping the filter so /edit shows the true latest transaction regardless of source.",
+    "seed_transactions() uses insert_many without a guard against a concurrent second dashboard call on an empty DB; two simultaneous first-hits could double-seed. Low probability but worth a unique index or a distinct sentinel doc.",
+    "server.py is 560 lines — near the 700-line threshold. Consider splitting Telegram handlers into a dedicated module before it grows further."
+  ],
+  "updated_files": ["/app/backend/tests/backend_test.py", "/app/backend/tests/__init__.py"],
+  "success_rate": {"backend": "100% (12/12)", "frontend": "not tested (backend-only request)"},
+  "seed_data_creation": "During tests: temporarily hard-deleted transactions to verify re-seed, then created 1 WEB-sourced TEST-* tx (soft-deleted by /undo) and 2 pending_captures with TEST_ prefix. Module-scoped fixture snapshots and restores the original transactions collection and purges TEST_* pending_captures, TEST-* audit_logs, and tg_updates on teardown.",
+  "should_call_test_agent_after_fix": false,
+  "should_main_agent_self_test": false,
+  "test_credentials": "Read from /app/backend/.env (OWNER_EMAIL/OWNER_PASSWORD). /app/memory/test_credentials.md is still a blank template — main agent may want to populate it.",
+  "context_for_next_testing_agent": "backend_test.py is a single TestLedgerly class so pytest-xdist loadscope keeps it on one worker (tests mutate shared Mongo state). Uses direct pymongo via MONGO_URL for count verification and cleanup. Webhook update_id is generated per-call via time+uuid. All webhook side-effects are background tasks (asyncio.create_task) so tests poll up to ~7s before asserting DB state.",
+  "rca_of_the_issue": "Verified both fixes in server.py: (1) /api/dashboard now seeds only when count_documents({}) == 0 rather than when active docs are empty — confirmed by soft-deleting all txs, calling /api/dashboard 3x, and asserting total Mongo count stays constant and dashboard returns zeros. (2) /undo no longer filters on source=TELEGRAM — confirmed by creating a source=WEB tx via POST /api/transactions and observing deletion_status=DELETED after a /undo webhook. Fresh-install seeding still fires (hard-delete → dashboard → count>0, repeatable)."
+}
