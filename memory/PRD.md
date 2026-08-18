@@ -40,6 +40,7 @@ Build a production-ready AI-powered bookkeeping application for small business o
 - 2026-08-18: Added persistence for confirmed captures, refreshed dashboard data, mobile navigation drawer, and invalid-login feedback
 - 2026-08-18: Verified public API and Playwright flows across desktop/mobile, including parser, persistence, search, navigation, and no-overflow checks
 - 2026-08-18: Live Telegram webhook activated — owner-only authorization, secret-token verification, update-id idempotency, `/start` `/help` `/today` `/recent` `/undo` commands, natural-language parsing routed through Gemini 3 Flash, audit logging, and Telegram reply confirmations
+- 2026-08-18: Added extended Telegram commands — `/summary` (week + month totals), `/profit` (today/week/month), `/sales` and `/expenses` (monthly totals + category breakdown), `/edit` (guidance + last transaction), `/settings` (workspace config)
 
 ## Telegram setup (implemented)
 - Server-side env vars: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_BACKEND_URL`

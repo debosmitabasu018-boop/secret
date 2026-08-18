@@ -189,12 +189,34 @@ async def _today_totals():
     expense = sum(x["amount"] for x in docs if x["transaction_type"]=="EXPENSE")
     return docs, income, expense
 
+async def _period_docs(days: Optional[int] = None, month_of: Optional[str] = None):
+    """Fetch active transactions for a rolling day window or a specific YYYY-MM month."""
+    query = {"deletion_status": {"$ne": "DELETED"}}
+    if days is not None:
+        start = (now_ist().date() - timedelta(days=days-1)).isoformat()
+        query["transaction_date"] = {"$gte": start}
+    elif month_of:
+        query["transaction_date"] = {"$regex": f"^{month_of}"}
+    return await db.transactions.find(query, {"_id": 0}).to_list(2000)
+
+def _split_totals(docs):
+    income = sum(x["amount"] for x in docs if x["transaction_type"] == "INCOME")
+    expense = sum(x["amount"] for x in docs if x["transaction_type"] == "EXPENSE")
+    return income, expense
+
+def _category_breakdown(docs, kind: str, top_n: int = 5):
+    totals = {}
+    for d in docs:
+        if d["transaction_type"] == kind:
+            totals[d["category"]] = totals.get(d["category"], 0) + d["amount"]
+    return sorted(totals.items(), key=lambda x: x[1], reverse=True)[:top_n]
+
 async def tg_handle_command(chat_id: str, text: str):
     cmd = text.split()[0].lower().split("@")[0]
     if cmd == "/start":
         await tg_send(chat_id, "👋 <b>Welcome to Ledgerly AI</b>\n\nJust tell me what you spent or earned in plain words — for example:\n• <i>spent 250 on petrol</i>\n• <i>service worth 600</i>\n• <i>received 5000 UPI from customer</i>\n\nType /help to see all commands.")
     elif cmd == "/help":
-        await tg_send(chat_id, "<b>Commands</b>\n/today – today's summary\n/recent – last 5 transactions\n/undo – remove the most recent entry\n/help – this message\n\nOr just message me naturally to log a transaction.")
+        await tg_send(chat_id, "<b>Commands</b>\n/today – today's summary\n/summary – week + month totals\n/profit – profit today / week / month\n/sales – income breakdown (this month)\n/expenses – expense breakdown (this month)\n/recent – last 5 transactions\n/undo – remove the most recent entry\n/edit – how to edit a transaction\n/settings – workspace configuration\n/help – this message\n\nOr just message me naturally to log a transaction.")
     elif cmd == "/today":
         docs, income, expense = await _today_totals()
         top_e = max((x for x in docs if x["transaction_type"]=="EXPENSE"), key=lambda x:x["amount"], default=None)
@@ -221,6 +243,91 @@ async def tg_handle_command(chat_id: str, text: str):
         await db.transactions.update_one({"transaction_id": last["transaction_id"]}, {"$set":{"deletion_status":"DELETED","status":"VOID","updated_at": datetime.now(timezone.utc).isoformat()}})
         await db.audit_logs.insert_one({"transaction_id": last["transaction_id"], "action":"UNDO_DELETE", "chat_id": chat_id, "at": datetime.now(timezone.utc).isoformat(), "snapshot": {k:v for k,v in last.items() if k != "_id"}})
         await tg_send(chat_id, f"↩️ Removed <b>{last['transaction_type'].title()}</b> · ₹{last['amount']:,.2f} · {last['category']}")
+    elif cmd == "/summary":
+        month_key = now_ist().strftime("%Y-%m")
+        week_docs = await _period_docs(days=7)
+        month_docs = await _period_docs(month_of=month_key)
+        wi, we = _split_totals(week_docs)
+        mi, me = _split_totals(month_docs)
+        margin = (mi - me) / mi * 100 if mi else 0
+        lines = ["📈 <b>Summary</b>", "",
+                 "<b>This Week (7d)</b>",
+                 f"Income: ₹{wi:,.2f}",
+                 f"Expenses: ₹{we:,.2f}",
+                 f"Profit: ₹{wi-we:,.2f}",
+                 "",
+                 f"<b>This Month ({month_key})</b>",
+                 f"Income: ₹{mi:,.2f}",
+                 f"Expenses: ₹{me:,.2f}",
+                 f"Profit: ₹{mi-me:,.2f}",
+                 f"Margin: {margin:.1f}%"]
+        await tg_send(chat_id, "\n".join(lines))
+    elif cmd == "/profit":
+        _, ti, te = await _today_totals()
+        week_docs = await _period_docs(days=7)
+        wi, we = _split_totals(week_docs)
+        month_docs = await _period_docs(month_of=now_ist().strftime("%Y-%m"))
+        mi, me = _split_totals(month_docs)
+        lines = ["💵 <b>Profit</b>", "",
+                 f"Today: ₹{ti-te:,.2f}",
+                 f"This Week: ₹{wi-we:,.2f}",
+                 f"This Month: ₹{mi-me:,.2f}"]
+        await tg_send(chat_id, "\n".join(lines))
+    elif cmd == "/sales":
+        month_key = now_ist().strftime("%Y-%m")
+        docs = await _period_docs(month_of=month_key)
+        income_docs = [d for d in docs if d["transaction_type"] == "INCOME"]
+        total = sum(d["amount"] for d in income_docs)
+        breakdown = _category_breakdown(docs, "INCOME")
+        lines = [f"💰 <b>Sales — {month_key}</b>", "",
+                 f"Total Income: ₹{total:,.2f}",
+                 f"Entries: {len(income_docs)}"]
+        if breakdown:
+            lines.append("")
+            lines.append("<b>By Category</b>")
+            for name, amt in breakdown:
+                lines.append(f"• {name}: ₹{amt:,.2f}")
+        await tg_send(chat_id, "\n".join(lines))
+    elif cmd == "/expenses":
+        month_key = now_ist().strftime("%Y-%m")
+        docs = await _period_docs(month_of=month_key)
+        exp_docs = [d for d in docs if d["transaction_type"] == "EXPENSE"]
+        total = sum(d["amount"] for d in exp_docs)
+        breakdown = _category_breakdown(docs, "EXPENSE")
+        lines = [f"💸 <b>Expenses — {month_key}</b>", "",
+                 f"Total Expenses: ₹{total:,.2f}",
+                 f"Entries: {len(exp_docs)}"]
+        if breakdown:
+            lines.append("")
+            lines.append("<b>By Category</b>")
+            for name, amt in breakdown:
+                lines.append(f"• {name}: ₹{amt:,.2f}")
+        await tg_send(chat_id, "\n".join(lines))
+    elif cmd == "/edit":
+        last = await db.transactions.find_one({"deletion_status": {"$ne": "DELETED"}, "source": "TELEGRAM"}, sort=[("created_at", -1)])
+        lines = ["✏️ <b>Edit a Transaction</b>", "",
+                 "Reply naturally, e.g. <i>change the last 250 petrol expense to 300</i>, and I'll update it after confirmation."]
+        if last:
+            lines += ["",
+                      "<b>Most recent</b>",
+                      f"{last['transaction_id']} · {last['transaction_type'].title()} ₹{last['amount']:,.2f} · {last['category']} · {last['transaction_date']}",
+                      "",
+                      "Tip: use /undo to remove it, then re-send the correct message."]
+        else:
+            lines.append("\nNo transactions yet.")
+        await tg_send(chat_id, "\n".join(lines))
+    elif cmd == "/settings":
+        month_docs = await _period_docs(month_of=now_ist().strftime("%Y-%m"))
+        lines = ["⚙️ <b>Settings</b>", "",
+                 f"Owner Chat ID: <code>{chat_id}</code>",
+                 "Currency: INR (₹)",
+                 "Timezone: Asia/Kolkata",
+                 "Parser: Gemini 3 Flash",
+                 "Google Sheets: DEMO MODE (pending credentials)",
+                 f"This month entries: {len(month_docs)}",
+                 "",
+                 "Dashboard: https://transaction-hub-418.emergent.host"]
+        await tg_send(chat_id, "\n".join(lines))
     else:
         await tg_send(chat_id, "Unknown command. Try /help.")
 
