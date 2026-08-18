@@ -173,14 +173,32 @@ async def sync_status(): return {"mode":"DEMO MODE", "status":"Healthy", "last_s
 
 # ---------------------------- Telegram Integration ----------------------------
 
-async def tg_send(chat_id: str, text: str):
+async def tg_send(chat_id: str, text: str, reply_markup: Optional[dict] = None):
     """Send a Telegram message. Silently logs failures; DB stays source of truth."""
+    if not TG_API: return
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    if reply_markup: payload["reply_markup"] = reply_markup
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            await c.post(f"{TG_API}/sendMessage", json=payload)
+    except Exception as exc:
+        logger.warning("Telegram send failed: %s", exc)
+
+async def tg_edit_message(chat_id: str, message_id: int, text: str):
     if not TG_API: return
     try:
         async with httpx.AsyncClient(timeout=10) as c:
-            await c.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True})
+            await c.post(f"{TG_API}/editMessageText", json={"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML"})
     except Exception as exc:
-        logger.warning("Telegram send failed: %s", exc)
+        logger.warning("Telegram edit failed: %s", exc)
+
+async def tg_answer_callback(cq_id: str, text: str = ""):
+    if not TG_API: return
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            await c.post(f"{TG_API}/answerCallbackQuery", json={"callback_query_id": cq_id, "text": text})
+    except Exception as exc:
+        logger.warning("Telegram answerCallbackQuery failed: %s", exc)
 
 async def _today_totals():
     today = now_ist().date().isoformat()
@@ -336,7 +354,7 @@ async def tg_handle_message(chat_id: str, text: str, message_id: Optional[int] =
     amount = parsed.get("amount")
     tx_type = parsed.get("transaction_type")
     confidence = float(parsed.get("confidence") or 0)
-    if not amount or not tx_type or confidence < 0.6:
+    if not amount or not tx_type:
         missing = []
         if not amount: missing.append("amount")
         if not tx_type: missing.append("income or expense")
@@ -358,21 +376,105 @@ async def tg_handle_message(chat_id: str, text: str, message_id: Optional[int] =
         ai_confidence=confidence,
         telegram_chat_id=str(chat_id),
     )
-    await db.transactions.insert_one(tx.model_dump())
-    await db.audit_logs.insert_one({"transaction_id": tx.transaction_id, "action":"CREATE", "chat_id": str(chat_id), "message_id": message_id, "at": datetime.now(timezone.utc).isoformat(), "original_message": text})
-    _, income, expense = await _today_totals()
-    emoji = "💰" if tx_type=="INCOME" else "💸"
-    label = "Income" if tx_type=="INCOME" else "Expense"
+    tx_doc = tx.model_dump()
+    emoji = "💰" if tx_type == "INCOME" else "💸"
+    label = "Income" if tx_type == "INCOME" else "Expense"
     sub = f" · {tx.subcategory}" if tx.subcategory else ""
-    reply = (
-        f"✅ <b>Recorded</b>\n\n"
-        f"{emoji} {label}: ₹{tx.amount:,.2f}\n"
-        f"📁 {tx.category}{sub}\n"
-        f"💳 {tx.payment_method}\n"
-        f"📅 {tx.transaction_date}\n\n"
-        f"<b>Today</b>\nIncome: ₹{income:,.2f}\nExpenses: ₹{expense:,.2f}\nProfit: ₹{income-expense:,.2f}"
-    )
-    await tg_send(str(chat_id), reply)
+    if confidence >= 0.75:
+        # High confidence — auto-save
+        await db.transactions.insert_one(tx_doc)
+        await db.audit_logs.insert_one({"transaction_id": tx.transaction_id, "action": "CREATE", "chat_id": str(chat_id), "message_id": message_id, "at": datetime.now(timezone.utc).isoformat(), "original_message": text})
+        _, income, expense = await _today_totals()
+        reply = (
+            f"✅ <b>Recorded</b>\n\n"
+            f"{emoji} {label}: ₹{tx.amount:,.2f}\n"
+            f"📁 {tx.category}{sub}\n"
+            f"💳 {tx.payment_method}\n"
+            f"📅 {tx.transaction_date}\n\n"
+            f"<b>Today</b>\nIncome: ₹{income:,.2f}\nExpenses: ₹{expense:,.2f}\nProfit: ₹{income-expense:,.2f}"
+        )
+        await tg_send(str(chat_id), reply)
+    else:
+        # Medium confidence — pending confirmation with inline buttons
+        capture_id = uuid.uuid4().hex[:12]
+        await db.pending_captures.insert_one({
+            "capture_id": capture_id,
+            "chat_id": str(chat_id),
+            "tx": tx_doc,
+            "original_message": text,
+            "message_id": message_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        preview = (
+            f"🤔 <b>Please confirm</b> (confidence {confidence:.0%})\n\n"
+            f"{emoji} {label}: ₹{tx.amount:,.2f}\n"
+            f"📁 {tx.category}{sub}\n"
+            f"💳 {tx.payment_method}\n"
+            f"📅 {tx.transaction_date}\n"
+            f"📝 <i>{text}</i>"
+        )
+        buttons = {"inline_keyboard": [[
+            {"text": "✅ Confirm", "callback_data": f"c:{capture_id}"},
+            {"text": "🚫 Cancel", "callback_data": f"x:{capture_id}"},
+        ]]}
+        await tg_send(str(chat_id), preview, reply_markup=buttons)
+
+async def tg_handle_callback(cq: dict):
+    cq_id = cq.get("id", "")
+    data = cq.get("data", "") or ""
+    message = cq.get("message") or {}
+    chat_id = str((message.get("chat") or {}).get("id") or "")
+    message_id = message.get("message_id")
+    if not chat_id or not data or ":" not in data:
+        await tg_answer_callback(cq_id)
+        return
+    action, capture_id = data.split(":", 1)
+    pending = await db.pending_captures.find_one({"capture_id": capture_id}, {"_id": 0})
+    if not pending:
+        await tg_answer_callback(cq_id, "Expired")
+        if message_id:
+            await tg_edit_message(chat_id, message_id, "⚠️ This confirmation has expired.")
+        return
+    await db.pending_captures.delete_one({"capture_id": capture_id})
+    if action == "c":
+        tx_doc = pending["tx"]
+        await db.transactions.insert_one(tx_doc)
+        await db.audit_logs.insert_one({
+            "transaction_id": tx_doc["transaction_id"],
+            "action": "CREATE_CONFIRMED",
+            "chat_id": chat_id,
+            "message_id": pending.get("message_id"),
+            "at": datetime.now(timezone.utc).isoformat(),
+            "original_message": pending.get("original_message", ""),
+        })
+        _, income, expense = await _today_totals()
+        emoji = "💰" if tx_doc["transaction_type"] == "INCOME" else "💸"
+        label = "Income" if tx_doc["transaction_type"] == "INCOME" else "Expense"
+        sub = f" · {tx_doc['subcategory']}" if tx_doc.get("subcategory") else ""
+        confirmed = (
+            f"✅ <b>Recorded</b>\n\n"
+            f"{emoji} {label}: ₹{tx_doc['amount']:,.2f}\n"
+            f"📁 {tx_doc['category']}{sub}\n"
+            f"💳 {tx_doc['payment_method']}\n"
+            f"📅 {tx_doc['transaction_date']}\n\n"
+            f"<b>Today</b>\nIncome: ₹{income:,.2f}\nExpenses: ₹{expense:,.2f}\nProfit: ₹{income-expense:,.2f}"
+        )
+        await tg_answer_callback(cq_id, "Saved")
+        if message_id:
+            await tg_edit_message(chat_id, message_id, confirmed)
+    elif action == "x":
+        await db.audit_logs.insert_one({
+            "transaction_id": pending["tx"].get("transaction_id"),
+            "action": "CANCEL_PENDING",
+            "chat_id": chat_id,
+            "at": datetime.now(timezone.utc).isoformat(),
+            "original_message": pending.get("original_message", ""),
+        })
+        await tg_answer_callback(cq_id, "Cancelled")
+        if message_id:
+            await tg_edit_message(chat_id, message_id, "🚫 <b>Cancelled</b> — no transaction recorded.")
+    else:
+        await tg_answer_callback(cq_id)
 
 @api.post("/telegram/webhook")
 async def telegram_webhook(request: Request):
@@ -393,6 +495,14 @@ async def telegram_webhook(request: Request):
         if existing:
             return {"ok": True}
         await db.tg_updates.insert_one({"update_id": update_id, "received_at": datetime.now(timezone.utc).isoformat()})
+    # Callback query (inline button tap)
+    callback_query = update.get("callback_query")
+    if callback_query:
+        cq_chat_id = str(((callback_query.get("message") or {}).get("chat") or {}).get("id") or "")
+        if TELEGRAM_OWNER_CHAT_ID and cq_chat_id != str(TELEGRAM_OWNER_CHAT_ID):
+            return {"ok": True}
+        asyncio.create_task(tg_handle_callback(callback_query))
+        return {"ok": True}
     message = update.get("message") or update.get("edited_message") or {}
     chat = message.get("chat") or {}
     chat_id = str(chat.get("id") or "")
@@ -428,7 +538,7 @@ async def register_telegram_webhook():
         logger.info("Telegram webhook not registered (missing token or PUBLIC_BACKEND_URL).")
         return
     url = f"{PUBLIC_BACKEND_URL.rstrip('/')}/api/telegram/webhook"
-    payload = {"url": url, "allowed_updates": ["message", "edited_message"]}
+    payload = {"url": url, "allowed_updates": ["message", "edited_message", "callback_query"]}
     if TELEGRAM_WEBHOOK_SECRET:
         payload["secret_token"] = TELEGRAM_WEBHOOK_SECRET
     try:
