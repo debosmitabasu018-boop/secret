@@ -102,7 +102,7 @@ async def root(): return {"message": "Ledgerly AI API ready"}
 @api.post("/auth/login")
 async def login(data: LoginIn):
     if data.email == os.environ.get("OWNER_EMAIL") and data.password == os.environ.get("OWNER_PASSWORD"):
-        return {"token": "ledgerly-demo-session", "user": {"name": "Aarav Mehta", "email": data.email}}
+        return {"token": "ledgerly-demo-session", "user": {"name": "Bappa Naskar", "email": data.email}}
     raise HTTPException(401, "Incorrect owner email or password")
 
 @api.post("/transactions/parse")
