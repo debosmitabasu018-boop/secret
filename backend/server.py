@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException
+from fastapi import FastAPI, APIRouter, HTTPException, Request
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
-import os, uuid, re, json, logging
+import os, uuid, re, json, logging, httpx, asyncio
 
 ROOT_DIR = os.path.dirname(__file__)
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
@@ -16,6 +16,13 @@ app = FastAPI(title="Ledgerly AI API")
 api = APIRouter(prefix="/api")
 IST = ZoneInfo("Asia/Kolkata")
 logger = logging.getLogger("ledgerly")
+logging.basicConfig(level=logging.INFO)
+
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_OWNER_CHAT_ID = os.environ.get("TELEGRAM_OWNER_CHAT_ID", "").strip()
+TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+PUBLIC_BACKEND_URL = os.environ.get("PUBLIC_BACKEND_URL", "").strip()
+TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}" if TELEGRAM_TOKEN else None
 
 class Transaction(BaseModel):
     transaction_id: str = Field(default_factory=lambda: f"TX-{uuid.uuid4().hex[:8].upper()}")
@@ -163,6 +170,170 @@ async def seed_transactions():
 
 @api.get("/sync/status")
 async def sync_status(): return {"mode":"DEMO MODE", "status":"Healthy", "last_sync":"Just now", "note":"Writes are safely simulated until Google credentials are connected."}
+
+# ---------------------------- Telegram Integration ----------------------------
+
+async def tg_send(chat_id: str, text: str):
+    """Send a Telegram message. Silently logs failures; DB stays source of truth."""
+    if not TG_API: return
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            await c.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True})
+    except Exception as exc:
+        logger.warning("Telegram send failed: %s", exc)
+
+async def _today_totals():
+    today = now_ist().date().isoformat()
+    docs = await db.transactions.find({"deletion_status":{"$ne":"DELETED"}, "transaction_date": today}, {"_id":0}).to_list(500)
+    income = sum(x["amount"] for x in docs if x["transaction_type"]=="INCOME")
+    expense = sum(x["amount"] for x in docs if x["transaction_type"]=="EXPENSE")
+    return docs, income, expense
+
+async def tg_handle_command(chat_id: str, text: str):
+    cmd = text.split()[0].lower().split("@")[0]
+    if cmd == "/start":
+        await tg_send(chat_id, "👋 <b>Welcome to Ledgerly AI</b>\n\nJust tell me what you spent or earned in plain words — for example:\n• <i>spent 250 on petrol</i>\n• <i>service worth 600</i>\n• <i>received 5000 UPI from customer</i>\n\nType /help to see all commands.")
+    elif cmd == "/help":
+        await tg_send(chat_id, "<b>Commands</b>\n/today – today's summary\n/recent – last 5 transactions\n/undo – remove the most recent entry\n/help – this message\n\nOr just message me naturally to log a transaction.")
+    elif cmd == "/today":
+        docs, income, expense = await _today_totals()
+        top_e = max((x for x in docs if x["transaction_type"]=="EXPENSE"), key=lambda x:x["amount"], default=None)
+        top_i = max((x for x in docs if x["transaction_type"]=="INCOME"), key=lambda x:x["amount"], default=None)
+        lines = [f"📊 <b>Today's Summary</b>", "", f"Income: ₹{income:,.2f}", f"Expenses: ₹{expense:,.2f}", f"Net Profit: ₹{income-expense:,.2f}", "", f"Transactions: {len(docs)}"]
+        if top_e: lines.append(f"Top Expense: {top_e['category']} — ₹{top_e['amount']:,.2f}")
+        if top_i: lines.append(f"Top Income: {top_i['category']} — ₹{top_i['amount']:,.2f}")
+        await tg_send(chat_id, "\n".join(lines))
+    elif cmd == "/recent":
+        docs = await db.transactions.find({"deletion_status":{"$ne":"DELETED"}}, {"_id":0}).sort("created_at", -1).to_list(5)
+        if not docs:
+            await tg_send(chat_id, "No transactions yet. Send me a message to log one.")
+            return
+        lines = ["🧾 <b>Recent Transactions</b>", ""]
+        for d in docs:
+            sign = "+" if d["transaction_type"]=="INCOME" else "−"
+            lines.append(f"{sign}₹{d['amount']:,.2f} · {d['category']} · {d['transaction_date']}")
+        await tg_send(chat_id, "\n".join(lines))
+    elif cmd == "/undo":
+        last = await db.transactions.find_one({"deletion_status":{"$ne":"DELETED"}, "source":"TELEGRAM"}, sort=[("created_at",-1)])
+        if not last:
+            await tg_send(chat_id, "Nothing to undo.")
+            return
+        await db.transactions.update_one({"transaction_id": last["transaction_id"]}, {"$set":{"deletion_status":"DELETED","status":"VOID","updated_at": datetime.now(timezone.utc).isoformat()}})
+        await db.audit_logs.insert_one({"transaction_id": last["transaction_id"], "action":"UNDO_DELETE", "chat_id": chat_id, "at": datetime.now(timezone.utc).isoformat(), "snapshot": {k:v for k,v in last.items() if k != "_id"}})
+        await tg_send(chat_id, f"↩️ Removed <b>{last['transaction_type'].title()}</b> · ₹{last['amount']:,.2f} · {last['category']}")
+    else:
+        await tg_send(chat_id, "Unknown command. Try /help.")
+
+async def tg_handle_message(chat_id: str, text: str, message_id: Optional[int] = None):
+    parsed = await gemini_parse(text)
+    amount = parsed.get("amount")
+    tx_type = parsed.get("transaction_type")
+    confidence = float(parsed.get("confidence") or 0)
+    if not amount or not tx_type or confidence < 0.6:
+        missing = []
+        if not amount: missing.append("amount")
+        if not tx_type: missing.append("income or expense")
+        hint = " and ".join(missing) if missing else "more detail"
+        await tg_send(chat_id, f"🤔 I couldn't confidently read that. Please include {hint} — for example: <i>spent 250 on petrol</i>.")
+        return
+    tx = Transaction(
+        transaction_type=tx_type,
+        category=parsed.get("category") or ("Other Income" if tx_type=="INCOME" else "Other Expense"),
+        subcategory=parsed.get("subcategory") or "",
+        amount=float(amount),
+        currency=parsed.get("currency") or "INR",
+        payment_method=(parsed.get("payment_method") or "UNKNOWN").upper(),
+        description=parsed.get("description") or text[:80],
+        transaction_date=parsed.get("transaction_date") or now_ist().date().isoformat(),
+        transaction_time=now_ist().strftime("%H:%M"),
+        source="TELEGRAM",
+        original_message=text,
+        ai_confidence=confidence,
+        telegram_chat_id=str(chat_id),
+    )
+    await db.transactions.insert_one(tx.model_dump())
+    await db.audit_logs.insert_one({"transaction_id": tx.transaction_id, "action":"CREATE", "chat_id": str(chat_id), "message_id": message_id, "at": datetime.now(timezone.utc).isoformat(), "original_message": text})
+    _, income, expense = await _today_totals()
+    emoji = "💰" if tx_type=="INCOME" else "💸"
+    label = "Income" if tx_type=="INCOME" else "Expense"
+    sub = f" · {tx.subcategory}" if tx.subcategory else ""
+    reply = (
+        f"✅ <b>Recorded</b>\n\n"
+        f"{emoji} {label}: ₹{tx.amount:,.2f}\n"
+        f"📁 {tx.category}{sub}\n"
+        f"💳 {tx.payment_method}\n"
+        f"📅 {tx.transaction_date}\n\n"
+        f"<b>Today</b>\nIncome: ₹{income:,.2f}\nExpenses: ₹{expense:,.2f}\nProfit: ₹{income-expense:,.2f}"
+    )
+    await tg_send(str(chat_id), reply)
+
+@api.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+    # Verify Telegram secret token header if configured
+    if TELEGRAM_WEBHOOK_SECRET:
+        header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if header != TELEGRAM_WEBHOOK_SECRET:
+            logger.warning("Rejected webhook: bad secret token")
+            return {"ok": True}
+    try:
+        update = await request.json()
+    except Exception:
+        return {"ok": True}
+    update_id = update.get("update_id")
+    # Idempotency guard against duplicate deliveries
+    if update_id is not None:
+        existing = await db.tg_updates.find_one({"update_id": update_id})
+        if existing:
+            return {"ok": True}
+        await db.tg_updates.insert_one({"update_id": update_id, "received_at": datetime.now(timezone.utc).isoformat()})
+    message = update.get("message") or update.get("edited_message") or {}
+    chat = message.get("chat") or {}
+    chat_id = str(chat.get("id") or "")
+    if not chat_id:
+        return {"ok": True}
+    # Owner authorization — silently drop non-owner traffic
+    if TELEGRAM_OWNER_CHAT_ID and chat_id != str(TELEGRAM_OWNER_CHAT_ID):
+        logger.info("Unauthorized Telegram chat rejected")
+        return {"ok": True}
+    text = (message.get("text") or "").strip()
+    if not text:
+        return {"ok": True}
+    # Process in background so Telegram gets a fast 200 OK
+    if text.startswith("/"):
+        asyncio.create_task(tg_handle_command(chat_id, text))
+    else:
+        asyncio.create_task(tg_handle_message(chat_id, text, message.get("message_id")))
+    return {"ok": True}
+
+@api.get("/telegram/status")
+async def telegram_status():
+    if not TG_API:
+        return {"configured": False, "note": "TELEGRAM_BOT_TOKEN missing"}
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            info = (await c.get(f"{TG_API}/getWebhookInfo")).json()
+        return {"configured": True, "owner_chat_id_set": bool(TELEGRAM_OWNER_CHAT_ID), "webhook": info.get("result", {})}
+    except Exception as exc:
+        return {"configured": True, "error": str(exc)}
+
+async def register_telegram_webhook():
+    if not TG_API or not PUBLIC_BACKEND_URL:
+        logger.info("Telegram webhook not registered (missing token or PUBLIC_BACKEND_URL).")
+        return
+    url = f"{PUBLIC_BACKEND_URL.rstrip('/')}/api/telegram/webhook"
+    payload = {"url": url, "allowed_updates": ["message", "edited_message"]}
+    if TELEGRAM_WEBHOOK_SECRET:
+        payload["secret_token"] = TELEGRAM_WEBHOOK_SECRET
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.post(f"{TG_API}/setWebhook", json=payload)
+            logger.info("Telegram setWebhook status=%s", r.status_code)
+    except Exception as exc:
+        logger.warning("setWebhook failed: %s", exc)
+
+@app.on_event("startup")
+async def _startup():
+    await register_telegram_webhook()
 
 app.include_router(api)
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","), allow_methods=["*"], allow_headers=["*"])

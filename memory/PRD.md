@@ -39,14 +39,22 @@ Build a production-ready AI-powered bookkeeping application for small business o
 - 2026-08-18: Added natural-language quick capture with parse preview and confirmation
 - 2026-08-18: Added persistence for confirmed captures, refreshed dashboard data, mobile navigation drawer, and invalid-login feedback
 - 2026-08-18: Verified public API and Playwright flows across desktop/mobile, including parser, persistence, search, navigation, and no-overflow checks
+- 2026-08-18: Live Telegram webhook activated — owner-only authorization, secret-token verification, update-id idempotency, `/start` `/help` `/today` `/recent` `/undo` commands, natural-language parsing routed through Gemini 3 Flash, audit logging, and Telegram reply confirmations
+
+## Telegram setup (implemented)
+- Server-side env vars: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_BACKEND_URL`
+- Webhook endpoint: `POST /api/telegram/webhook` (verifies `X-Telegram-Bot-Api-Secret-Token`)
+- Status endpoint: `GET /api/telegram/status`
+- Registration: automatic on backend startup via Telegram `setWebhook`
+- Idempotency store: `tg_updates` collection keyed on `update_id`
+- Audit log: `audit_logs` collection (CREATE / UNDO_DELETE)
 
 ## Prioritized backlog
 ### P0
-- Configure Telegram bot token and owner chat ID, register webhook, and connect inbound updates
 - Replace DEMO MODE Google Sheets writes with service-account append/update/retry flow
-- Add transaction audit log collection and duplicate Telegram update/message protection
 
 ### P1
+- Add remaining Telegram commands (`/summary`, `/expenses`, `/sales`, `/profit`, `/edit`, `/settings`) and inline confirmation buttons for ambiguous entries
 - Add full edit and undo confirmation flows from Telegram and dashboard
 - Add date-range filters, monthly comparison, payment-method charts, and reports page data
 - Add custom categories and settings persistence
