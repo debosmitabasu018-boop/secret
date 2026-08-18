@@ -1,0 +1,55 @@
+{
+  "app_name": "Telegram Bookkeeping & AI Assistant (Ledgerly AI)",
+  "app_type": "hybrid_fullstack",
+  "theme": "dark",
+  "archetype": "LUXURY_FINTECH",
+  "typography": {
+    "headings": "Outfit, sans-serif",
+    "body": "Plus Jakarta Sans, sans-serif",
+    "mono": "JetBrains Mono, monospace"
+  },
+  "colors": {
+    "primary": "#6366F1",
+    "primary_hover": "#4F46E5",
+    "background": "#0B0F19",
+    "surface": "#111827",
+    "surface_border": "#1F2937",
+    "text": "#F9FAFB",
+    "text_muted": "#9CA3AF",
+    "accent_emerald": "#10B981",
+    "accent_amber": "#F59E0B",
+    "accent_rose": "#F43F5E",
+    "telegram_blue": "#229ED9"
+  },
+  "layout": {
+    "sidebar_width": "280px",
+    "grid_gap": "1.5rem",
+    "border_radius": "0.75rem"
+  },
+  "image_urls": {
+    "dashboard_hero": "https://images.pexels.com/photos/36755611/pexels-photo-36755611.jpeg",
+    "analytics_preview": "https://images.pexels.com/photos/36950633/pexels-photo-36950633.jpeg",
+    "abstract_glow": "https://images.unsplash.com/photo-1784114605058-c4f36e5db22d"
+  },
+  "pages": [
+    "Dashboard",
+    "Transactions",
+    "Income",
+    "Expenses",
+    "Reports",
+    "Categories",
+    "Settings",
+    "Google Sheets Sync",
+    "Telegram Bot"
+  ],
+  "features": [
+    "Telegram natural-language bot simulator & transaction parser",
+    "Ambiguity confirmation dialogs & duplicate protection",
+    "Full CRUD on transactions with undo & audit trail",
+    "Interactive charts & Asia/Kolkata timezone support",
+    "Google Sheets sync status tracking (mocked writes for demo)",
+    "Web login & owner authorization (Telegram auth / passcode)",
+    "Rate limiting & error handling telemetry"
+  ],
+  "data_testid_convention": "kebab-case role-based testid attributes on all interactive elements"
+}
