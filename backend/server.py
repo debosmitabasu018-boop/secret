@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Request
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Query
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -131,28 +131,111 @@ async def delete_transaction(tx_id: str):
     await db.transactions.update_one({"transaction_id": tx_id}, {"$set": {"deletion_status": "DELETED", "status": "VOID", "updated_at": datetime.now(timezone.utc).isoformat()}})
     return {"ok": True}
 
+def _resolve_range(key: str, from_str: Optional[str], to_str: Optional[str]):
+    today = now_ist().date()
+    if key == "today": return today, today, "Today"
+    if key == "yesterday":
+        y = today - timedelta(days=1); return y, y, "Yesterday"
+    if key == "7d": return today - timedelta(days=6), today, "Last 7 days"
+    if key == "30d": return today - timedelta(days=29), today, "Last 30 days"
+    if key == "this_month": return today.replace(day=1), today, "This month"
+    if key == "last_month":
+        first = today.replace(day=1)
+        prev_end = first - timedelta(days=1)
+        return prev_end.replace(day=1), prev_end, "Last month"
+    if key == "all": return None, None, "All time"
+    if key == "custom" and from_str and to_str:
+        try:
+            f = datetime.strptime(from_str, "%Y-%m-%d").date()
+            t = datetime.strptime(to_str, "%Y-%m-%d").date()
+            if f > t: f, t = t, f
+            return f, t, f"{f.strftime('%d %b %Y')} → {t.strftime('%d %b %Y')}"
+        except Exception:
+            pass
+    return today - timedelta(days=6), today, "Last 7 days"
+
 @api.get("/dashboard")
-async def dashboard():
+async def dashboard(
+    range_key: str = Query("7d", alias="range"),
+    from_date: Optional[str] = Query(None, alias="from"),
+    to_date: Optional[str] = Query(None, alias="to"),
+):
     # Seed only once — when the collection has never held any transactions.
     if await db.transactions.count_documents({}) == 0:
         await seed_transactions()
-    docs = await db.transactions.find({"deletion_status": {"$ne": "DELETED"}}, {"_id": 0}).to_list(1000)
-    today = now_ist().date().isoformat()
-    def total(items, kind): return round(sum(x["amount"] for x in items if x["transaction_type"] == kind), 2)
-    todays = [x for x in docs if x["transaction_date"] == today]
-    week = [x for x in docs if x["transaction_date"] >= (now_ist().date() - timedelta(days=6)).isoformat()]
-    month = [x for x in docs if x["transaction_date"][:7] == today[:7]]
-    categories = {}
+    start, end, label = _resolve_range(range_key, from_date, to_date)
+    query = {"deletion_status": {"$ne": "DELETED"}}
+    if start and end:
+        query["transaction_date"] = {"$gte": start.isoformat(), "$lte": end.isoformat()}
+    docs = await db.transactions.find(query, {"_id": 0}).to_list(5000)
+    income = round(sum(x["amount"] for x in docs if x["transaction_type"] == "INCOME"), 2)
+    expense = round(sum(x["amount"] for x in docs if x["transaction_type"] == "EXPENSE"), 2)
+    profit = round(income - expense, 2)
+    margin = round((profit / income * 100), 1) if income else 0.0
+    # Build daily buckets — cover the full range so the chart matches the picker
+    if start and end:
+        days_diff = (end - start).days
+        span_start, span_end = start, end
+    else:
+        # All-time: derive span from data
+        dates = sorted({x["transaction_date"] for x in docs}) or [now_ist().date().isoformat()]
+        span_start = datetime.strptime(dates[0], "%Y-%m-%d").date()
+        span_end = datetime.strptime(dates[-1], "%Y-%m-%d").date()
+        days_diff = (span_end - span_start).days
+    daily = []
+    fmt = "%a" if days_diff <= 7 else ("%d %b" if days_diff <= 60 else "%b %y")
+    for i in range(days_diff + 1):
+        d_obj = span_start + timedelta(days=i)
+        d = d_obj.isoformat()
+        day_docs = [x for x in docs if x["transaction_date"] == d]
+        daily.append({
+            "day": d_obj.strftime(fmt),
+            "date": d,
+            "income": round(sum(x["amount"] for x in day_docs if x["transaction_type"] == "INCOME"), 2),
+            "expenses": round(sum(x["amount"] for x in day_docs if x["transaction_type"] == "EXPENSE"), 2),
+        })
+    # Aggregate to weekly buckets if range is large
+    if days_diff > 60:
+        buckets: dict = {}
+        for row in daily:
+            date_obj = datetime.strptime(row["date"], "%Y-%m-%d").date()
+            wk_start = date_obj - timedelta(days=date_obj.weekday())
+            key_ = wk_start.isoformat()
+            b = buckets.setdefault(key_, {"day": wk_start.strftime("%d %b"), "date": key_, "income": 0.0, "expenses": 0.0})
+            b["income"] += row["income"]; b["expenses"] += row["expenses"]
+        daily = [dict(v, income=round(v["income"], 2), expenses=round(v["expenses"], 2)) for _, v in sorted(buckets.items())]
+    # Category & payment breakdowns
+    expense_cats: dict = {}; income_cats: dict = {}; payment_cats: dict = {}
     for x in docs:
-        if x["transaction_type"] == "EXPENSE": categories[x["category"]] = categories.get(x["category"], 0) + x["amount"]
-    return {"today": {"income": total(todays,"INCOME"), "expenses": total(todays,"EXPENSE"), "transactions": len(todays)}, "week": {"income": total(week,"INCOME"), "expenses": total(week,"EXPENSE")}, "month": {"income": total(month,"INCOME"), "expenses": total(month,"EXPENSE")}, "category_breakdown": [{"name": k, "value": round(v,2)} for k,v in categories.items()], "daily": daily_chart(docs), "recent": sorted(docs, key=lambda x: x["created_at"], reverse=True)[:6], "sheet_sync": {"status": "DEMO MODE", "synced": len([x for x in docs if x.get("google_sync_status") == "SYNCED"]), "pending": len(docs)}}
+        pm = (x.get("payment_method") or "UNKNOWN") or "UNKNOWN"
+        payment_cats[pm] = payment_cats.get(pm, 0) + x["amount"]
+        if x["transaction_type"] == "EXPENSE":
+            expense_cats[x["category"]] = expense_cats.get(x["category"], 0) + x["amount"]
+        else:
+            income_cats[x["category"]] = income_cats.get(x["category"], 0) + x["amount"]
+    def _sorted(d): return [{"name": k, "value": round(v, 2)} for k, v in sorted(d.items(), key=lambda kv: kv[1], reverse=True)]
+    recent = sorted(docs, key=lambda x: x.get("created_at", ""), reverse=True)[:8]
+    return {
+        "range": {"key": range_key, "label": label, "from": start.isoformat() if start else None, "to": end.isoformat() if end else None},
+        "totals": {"income": income, "expenses": expense, "profit": profit, "transactions": len(docs), "margin": margin},
+        # legacy shape retained for callers that still read today/week/month
+        "today": {"income": income, "expenses": expense, "transactions": len(docs)},
+        "week": {"income": income, "expenses": expense},
+        "month": {"income": income, "expenses": expense},
+        "daily": daily,
+        "category_breakdown": _sorted(expense_cats),
+        "income_breakdown": _sorted(income_cats),
+        "payment_breakdown": _sorted(payment_cats),
+        "recent": recent,
+        "sheet_sync": {"status": "DEMO MODE", "synced": len([x for x in docs if x.get("google_sync_status") == "SYNCED"]), "pending": len(docs)},
+    }
 
 def daily_chart(docs):
-    out=[]
-    for i in range(6,-1,-1):
-        d=(now_ist().date()-timedelta(days=i)).isoformat()
-        day=[x for x in docs if x["transaction_date"]==d]
-        out.append({"day": (now_ist().date()-timedelta(days=i)).strftime("%a"), "income": round(sum(x["amount"] for x in day if x["transaction_type"]=="INCOME"),2), "expenses": round(sum(x["amount"] for x in day if x["transaction_type"]=="EXPENSE"),2)})
+    out = []
+    for i in range(6, -1, -1):
+        d = (now_ist().date() - timedelta(days=i)).isoformat()
+        day = [x for x in docs if x["transaction_date"] == d]
+        out.append({"day": (now_ist().date() - timedelta(days=i)).strftime("%a"), "income": round(sum(x["amount"] for x in day if x["transaction_type"] == "INCOME"), 2), "expenses": round(sum(x["amount"] for x in day if x["transaction_type"] == "EXPENSE"), 2)})
     return out
 
 async def seed_transactions():
